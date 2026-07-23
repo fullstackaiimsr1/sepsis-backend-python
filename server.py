@@ -143,6 +143,7 @@ class HourlyLogCreate(BaseModel):
     urine_output_ml_hr: Optional[float] = Field(None, ge=0, le=2000)
     intake_fluid_ml_hr: Optional[float] = Field(None, ge=0, le=2000)
     intake_feed_ml_hr: Optional[float] = Field(None, ge=0, le=2000)
+    other_notes: Optional[str] = ""
     # Vasopressors / inotropes
     vaso_ne_dose: Optional[float] = Field(None, ge=0, le=10)
     vaso_adr_dose: Optional[float] = Field(None, ge=0, le=10)
@@ -219,6 +220,14 @@ class AntibioticModify(BaseModel):
 class AntibioticStop(BaseModel):
     stop_datetime: str
     stop_reason: Optional[str] = None
+
+
+def _prepare_hourly_doc(input: HourlyLogCreate, study_id: str) -> dict:
+    doc = input.model_dump()
+    if doc.get("map") is None and doc.get("systolic_bp") is not None and doc.get("diastolic_bp") is not None:
+        doc["map"] = round((2 * doc["diastolic_bp"] + doc["systolic_bp"]) / 3, 1)
+    doc["study_id"] = study_id
+    return doc
 
 
 # ---------------- Serializer ----------------
@@ -336,15 +345,24 @@ async def create_hourly(study_id: str, input: HourlyLogCreate, user: dict = Depe
     patient = await db.patients.find_one({"study_id": study_id})
     if not patient:
         raise HTTPException(status_code=404, detail="Patient not found")
-    doc = input.model_dump()
-    # Auto-calc MAP if not provided and both BPs present: MAP = (2*DBP + SBP) / 3
-    if doc.get("map") is None and doc.get("systolic_bp") is not None and doc.get("diastolic_bp") is not None:
-        doc["map"] = round((2 * doc["diastolic_bp"] + doc["systolic_bp"]) / 3, 1)
-    doc["study_id"] = study_id
+    doc = _prepare_hourly_doc(input, study_id)
     doc["created_at"] = datetime.now(timezone.utc).isoformat()
     res = await db.hourly_logs.insert_one(doc)
     doc["_id"] = res.inserted_id
     return serialize(doc)
+
+@api_router.put("/hourly/{log_id}")
+async def update_hourly(log_id: str, input: HourlyLogCreate, user: dict = Depends(get_current_user)):
+    existing = await db.hourly_logs.find_one({"_id": ObjectId(log_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Log not found")
+    doc = _prepare_hourly_doc(input, existing["study_id"])
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.hourly_logs.update_one({"_id": ObjectId(log_id)}, {"$set": doc})
+    updated = await db.hourly_logs.find_one({"_id": ObjectId(log_id)})
+    await _audit(user, "update", "hourly_log", entity_id=log_id, study_id=existing["study_id"],
+                 summary=f"Hourly log @ {input.log_time}")
+    return serialize(updated)
 
 @api_router.delete("/hourly/{log_id}")
 async def delete_hourly(log_id: str, user: dict = Depends(get_current_user)):
@@ -374,6 +392,20 @@ async def create_daily(study_id: str, input: DailyLabCreate, user: dict = Depend
                  study_id=study_id, summary=f"Lab draw Day {input.study_day} @ {input.lab_time}")
     return serialize(doc)
 
+@api_router.put("/daily/{lab_id}")
+async def update_daily(lab_id: str, input: DailyLabCreate, user: dict = Depends(get_current_user)):
+    existing = await db.daily_assessments.find_one({"_id": ObjectId(lab_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Lab not found")
+    doc = input.model_dump()
+    doc["study_id"] = existing["study_id"]
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.daily_assessments.update_one({"_id": ObjectId(lab_id)}, {"$set": doc})
+    updated = await db.daily_assessments.find_one({"_id": ObjectId(lab_id)})
+    await _audit(user, "update", "daily_lab", entity_id=lab_id, study_id=existing["study_id"],
+                 summary=f"Lab draw Day {input.study_day} @ {input.lab_time}")
+    return serialize(updated)
+
 @api_router.delete("/daily/{lab_id}")
 async def delete_daily(lab_id: str, user: dict = Depends(get_current_user)):
     res = await db.daily_assessments.delete_one({"_id": ObjectId(lab_id)})
@@ -399,6 +431,20 @@ async def create_pocus(study_id: str, input: PocusCreate, user: dict = Depends(g
     res = await db.pocus_entries.insert_one(doc)
     doc["_id"] = res.inserted_id
     return serialize(doc)
+
+@api_router.put("/pocus/{pocus_id}")
+async def update_pocus(pocus_id: str, input: PocusCreate, user: dict = Depends(get_current_user)):
+    existing = await db.pocus_entries.find_one({"_id": ObjectId(pocus_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Pocus not found")
+    doc = input.model_dump()
+    doc["study_id"] = existing["study_id"]
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.pocus_entries.update_one({"_id": ObjectId(pocus_id)}, {"$set": doc})
+    updated = await db.pocus_entries.find_one({"_id": ObjectId(pocus_id)})
+    await _audit(user, "update", "pocus", entity_id=pocus_id, study_id=existing["study_id"],
+                 summary=f"POCUS Day {input.study_day} @ {input.pocus_datetime}")
+    return serialize(updated)
 
 @api_router.delete("/pocus/{pocus_id}")
 async def delete_pocus(pocus_id: str, user: dict = Depends(get_current_user)):
@@ -452,6 +498,19 @@ async def create_antibiotic(study_id: str, input: AntibioticCreate, user: dict =
     await _audit(user, "create", "antibiotic", entity_id=str(res.inserted_id),
                  study_id=study_id, summary=f"Started {input.drug_name} ({input.indication_type})")
     return serialize(doc)
+
+@api_router.put("/antibiotics/{abx_id}")
+async def update_antibiotic(abx_id: str, input: AntibioticCreate, user: dict = Depends(get_current_user)):
+    existing = await db.antibiotics.find_one({"_id": ObjectId(abx_id)})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Antibiotic not found")
+    doc = input.model_dump()
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.antibiotics.update_one({"_id": ObjectId(abx_id)}, {"$set": doc})
+    updated = await db.antibiotics.find_one({"_id": ObjectId(abx_id)})
+    await _audit(user, "update", "antibiotic", entity_id=abx_id, study_id=existing["study_id"],
+                 summary=f"Edited {input.drug_name} ({input.indication_type})")
+    return serialize(updated)
 
 @api_router.put("/antibiotics/{abx_id}/modify")
 async def modify_antibiotic(abx_id: str, input: AntibioticModify, user: dict = Depends(get_current_user)):
@@ -525,7 +584,7 @@ PATIENT_FIELDS = ["study_id", "patient_name", "age", "gender", "icu_bed_number",
 HOURLY_FIELDS = ["study_id", "log_time", "heart_rate", "systolic_bp", "diastolic_bp", "map",
                  "resp_rate", "temp_f", "spo2", "gcs",
                  "mech_vent", "on_o2_supplement", "vent_mode", "fio2", "peep", "p_peak",
-                 "urine_output_ml_hr", "intake_fluid_ml_hr", "intake_feed_ml_hr",
+                 "urine_output_ml_hr", "intake_fluid_ml_hr", "intake_feed_ml_hr", "other_notes",
                  "vaso_ne_dose", "vaso_adr_dose", "vaso_vasopressin_dose",
                  "vaso_dopamine_dose", "vaso_dobutamine_dose"]
 DAILY_FIELDS = ["study_id", "study_day", "lab_time",

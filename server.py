@@ -281,6 +281,7 @@ async def list_patients(user: dict = Depends(get_current_user)):
         s = serialize(d)
         o = om.get(s.get("study_id"))
         s["icu_outcome"] = o.get("icu_outcome") if o else None
+        s["icu_days_stay"] = o.get("icu_days_stay") if o else None
         s["recovered_ward"] = o.get("recovered_ward") if o else None
         out.append(s)
     return out

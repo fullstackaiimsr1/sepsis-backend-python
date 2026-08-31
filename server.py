@@ -197,7 +197,7 @@ class OutcomesUpsert(BaseModel):
     sepsis_onset_time: Optional[str] = None
     final_diagnosis: Optional[str] = None
     icu_days_stay: Optional[int] = Field(None, ge=0, le=365)
-    icu_outcome: Optional[Literal["Death", "Recovered","Transferred"]] = None
+    icu_outcome: Optional[Literal["Death", "Recovered","Transferred","LAMA"]] = None
     recovered_ward: Optional[str] = None
 
 
